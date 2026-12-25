@@ -11,16 +11,19 @@
   START_DATE        1번 한자를 보낼 날짜 (기본 2026-10-14)
   REVIEW_ON_SUNDAY  일요일에 '지난 7일 복습' 보내기 (기본 true)
   MODE              normal | test | chatid | dry
-                    normal : 오늘 날짜에 해당하는 한자 발송
+                    normal : 오늘 날짜에 해당하는 한자 발송 (하루 한 번만 - last_sent.txt 로 중복 차단)
                     test   : 1번 한자를 지금 바로 발송 (연결 확인용)
                     chatid : 그룹방 chat_id 를 로그에서 찾기 (발송 안 함)
                     dry    : 발송하지 않고 메시지 내용만 로그에 출력
+  FORCE             true 이면 오늘 이미 보냈어도 다시 발송 (수동 실행용, 기본 false)
 """
 
+import http.client
 import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,7 +43,16 @@ REVIEW_ON_SUNDAY = (os.environ.get("REVIEW_ON_SUNDAY") or "true").strip().lower(
 #   'bold'  : 그냥 굵게만
 HANJA_STYLE = (os.environ.get("HANJA_STYLE") or "quote").strip().lower()
 MODE = (os.environ.get("MODE") or "normal").strip().lower()
+FORCE = (os.environ.get("FORCE") or "").strip().lower() == "true"
 KST = timezone(timedelta(hours=9))
+
+# 마지막으로 발송을 마친 날짜(한국시간 YYYY-MM-DD)를 기록해 두는 파일.
+# 예약 실행은 이 파일과 오늘 날짜를 비교해 하루 한 번만 보냅니다.
+SENT_FILE = os.path.join(BASE, "last_sent.txt")
+
+# 텔레그램 연결이 잠시 끊기거나 429/5xx 응답이 올 때 다시 시도하는 횟수와 대기 시간(초).
+TG_MAX_ATTEMPTS = 3
+TG_RETRY_DELAYS = (10, 20)
 
 
 # ---------------------------------------------------------------
@@ -605,8 +617,29 @@ def write_summary(md):
         pass
 
 
+def read_last_sent():
+    """마지막으로 발송을 마친 날짜(한국시간 YYYY-MM-DD)를 읽습니다. 없으면 빈 문자열."""
+    try:
+        with open(SENT_FILE, encoding="utf-8") as fp:
+            return fp.read().strip()
+    except OSError:
+        return ""
+
+
+def write_last_sent(day_text):
+    """발송을 마친 날짜(한국시간 YYYY-MM-DD)를 기록합니다."""
+    with open(SENT_FILE, "w", encoding="utf-8") as fp:
+        fp.write(day_text + "\n")
+
+
 def tg_api(method, params=None, get=False):
-    """텔레그램 Bot API 호출. 실패해도 예외를 던지지 않고 dict 로 돌려줍니다."""
+    """텔레그램 Bot API 호출. 텔레그램이 돌려준 오류 응답은 예외 없이 dict 로 돌려줍니다.
+
+    - 연결이 잠시 끊기거나(URLError·ConnectionError·TimeoutError·HTTPException),
+      429(호출 과다)·5xx(서버 일시 오류) 응답이 오면 잠시 기다렸다가 최대 3회까지 다시 시도합니다.
+    - 4xx(설정·권한·요청 오류)는 다시 시도해도 결과가 같으므로 한 번에 응답을 돌려줍니다.
+    - 마지막 시도까지 연결 오류가 계속되면 그 오류를 그대로 올립니다. (작업은 실패로 기록)
+    """
     if not TOKEN:
         raise SystemExit("오류: TELEGRAM_TOKEN 이 비어 있습니다. GitHub Secrets 를 확인하세요.")
     url = "https://api.telegram.org/bot%s/%s" % (TOKEN, method)
@@ -615,15 +648,39 @@ def tg_api(method, params=None, get=False):
     else:
         data = urllib.parse.urlencode(params or {}).encode("utf-8")
         req = urllib.request.Request(url, data=data)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "replace")
+
+    last_err = None
+    last_res = None
+    for attempt in range(1, TG_MAX_ATTEMPTS + 1):
+        wait = TG_RETRY_DELAYS[min(attempt - 1, len(TG_RETRY_DELAYS) - 1)]
         try:
-            return json.loads(body)
-        except ValueError:
-            return {"ok": False, "error_code": e.code, "raw": body}
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            try:
+                res = json.loads(body)
+            except ValueError:
+                res = {"ok": False, "error_code": e.code, "raw": body}
+            if e.code != 429 and not (500 <= e.code < 600):
+                return res
+            last_err = "HTTP %d" % e.code
+            last_res = res
+            if e.code == 429:
+                ra = (e.headers.get("Retry-After") or "").strip() if e.headers else ""
+                if ra.isdigit() and 0 < int(ra) <= 60:
+                    wait = int(ra)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
+            last_err = e
+            last_res = None
+        if attempt < TG_MAX_ATTEMPTS:
+            log("텔레그램 연결 오류(%s) — %d초 후 다시 시도합니다. (%d/%d)"
+                % (last_err, wait, attempt + 1, TG_MAX_ATTEMPTS))
+            time.sleep(wait)
+    if last_res is not None:
+        log("텔레그램 응답 오류(%s) — %d번 시도 후에도 실패했습니다." % (last_err, TG_MAX_ATTEMPTS))
+        return last_res
+    raise last_err
 
 
 def esc(t):
@@ -755,6 +812,14 @@ def main():
     log("실행 모드: %s" % MODE)
     log("오늘(한국시간): %s" % today.isoformat())
 
+    # 예약 실행은 하루 한 번만 보냅니다. cron 이 하루에 5번 걸려 있어
+    # 오늘 이미 발송을 마쳤으면 나머지 시간대 실행은 아무것도 보내지 않고 정상 종료합니다.
+    if MODE == "normal" and not FORCE and read_last_sent() == today.isoformat():
+        log("오늘(%s)은 이미 발송했습니다. 이번 실행은 건너뜁니다." % today.isoformat())
+        write_summary("## ⏭ 오늘은 이미 발송했습니다 (%s)\n\n같은 한자를 두 번 보내지 않기 위해 건너뜁니다."
+                      % today.isoformat())
+        return
+
     if MODE == "test":
         text = build_card(data[0], 1)
     else:
@@ -809,6 +874,10 @@ def main():
                       "`chat not found` -> CHAT_ID 오타 / `Unauthorized` -> TELEGRAM_TOKEN 오타")
         sys.exit(1)
     log("발송 완료!")
+    if MODE == "normal":
+        # 실제 발송에 성공한 normal 실행에서만 기록합니다. (test/dry/chatid 는 기록을 건드리지 않음)
+        write_last_sent(today.isoformat())
+        log("발송 기록 저장: last_sent.txt <- %s" % today.isoformat())
     write_summary("## ✅ 발송 완료\n\n```\n" + text + "\n```")
 
 
